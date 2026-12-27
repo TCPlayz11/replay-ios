@@ -1,21 +1,25 @@
 diff --git a/Locus/App/LocusApp.swift b/Locus/App/LocusApp.swift
-index 3020474..be3b968 100644
+index 3020474..68336ef 100644
 --- a/Locus/App/LocusApp.swift
 +++ b/Locus/App/LocusApp.swift
-@@ -6,6 +6,11 @@ struct LocusApp: App {
+@@ -6,6 +6,15 @@ struct LocusApp: App {
      @StateObject private var pairing = PairingStore()
      @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
  
 +    init() {
 +        replayLoopbackStart()
 +        PairingPorts.shared.start()
++        // Look for the pairing port once the loopback has had a moment to come up.
++        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
++            if LocalDevVPN.isConnected { PairingPorts.shared.search(TunnelConfig.targetIP) }
++        }
 +    }
 +
      /// Map when setup finished, or when already paired outside this walkthrough.
      private var showMap: Bool {
          setupComplete || (pairing.hasPairingFile && !SetupGate.isInProgress)
 diff --git a/Locus/Engine/LocationEngine.swift b/Locus/Engine/LocationEngine.swift
-index 9c7bcfe..ac073b0 100644
+index 9c7bcfe..6ef013f 100644
 --- a/Locus/Engine/LocationEngine.swift
 +++ b/Locus/Engine/LocationEngine.swift
 @@ -15,7 +15,7 @@ enum LocationEngineError: LocalizedError {
@@ -47,7 +51,7 @@ index 9c7bcfe..ac073b0 100644
          let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
          guard inetResult == 1 else { return invalidIP }
  
-@@ -119,23 +122,40 @@ enum LocationEngine {
+@@ -119,23 +122,41 @@ enum LocationEngine {
          guard let pairingHandle else { return pairingRead }
          defer { rp_pairing_file_free(pairingHandle) }
  
@@ -99,7 +103,8 @@ index 9c7bcfe..ac073b0 100644
 -            idevice_error_free(providerError)
 -            cleanup()
 +        guard connected else {
-+            lastTunnelDetail = notes.joined(separator: "; ")
++            PairingPorts.shared.search(deviceIP)
++            lastTunnelDetail = notes.joined(separator: "; ") + ". Port search: " + PairingPorts.shared.summary
              return tunnelCreate
          }
  
@@ -131,10 +136,10 @@ index 192345c..1998467 100644
  
 diff --git a/Locus/Engine/PairingPorts.swift b/Locus/Engine/PairingPorts.swift
 new file mode 100644
-index 0000000..ed827ad
+index 0000000..5166717
 --- /dev/null
 +++ b/Locus/Engine/PairingPorts.swift
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,198 @@
 +import Darwin
 +import Foundation
 +
@@ -147,6 +152,139 @@ index 0000000..ed827ad
 +    private var services: [NetService] = []
 +    private var found: [Int] = []
 +    private let lock = NSLock()
++    private var searched: UInt16?
++    private var searching = false
++    private var result = "not searched yet"
++
++    /// What the last port search found, for Settings and error messages.
++    var summary: String {
++        lock.lock()
++        defer { lock.unlock() }
++        return result
++    }
++
++    /// Knocks on the phone's dynamic ports, in the background, for the one that
++    /// answers like the pairing service. iOS hands ports out in order from 49152,
++    /// so the listener is often not on 49152 itself.
++    func search(_ ip: String) {
++        lock.lock()
++        if searching {
++            lock.unlock()
++            return
++        }
++        searching = true
++        result = "searching"
++        lock.unlock()
++
++        DispatchQueue.global(qos: .userInitiated).async {
++            var found: UInt16?
++            var open = 0
++            var first = 49152
++            while found == nil && first <= 65535 {
++                let batch = first...min(first + 63, 65535)
++                for port in Self.openPorts(ip, batch) {
++                    open += 1
++                    if Self.answersAsPairing(ip, port) {
++                        found = port
++                        break
++                    }
++                }
++                first += 64
++            }
++            self.lock.lock()
++            self.searched = found
++            self.searching = false
++            self.result = found.map { "found \($0)" } ?? "none found, \(open) other ports open"
++            self.lock.unlock()
++        }
++    }
++
++    private static func address(_ ip: String, _ port: UInt16) -> sockaddr_in? {
++        var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
++        address.sin_family = sa_family_t(AF_INET)
++        address.sin_port = in_port_t(port).bigEndian
++        return inet_pton(AF_INET, ip, &address.sin_addr) == 1 ? address : nil
++    }
++
++    /// Starts a non-blocking connection; returns the socket, or nil if it failed at once.
++    private static func dial(_ ip: String, _ port: UInt16) -> Int32? {
++        guard var target = address(ip, port) else { return nil }
++        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
++        guard fd >= 0 else { return nil }
++        var on: Int32 = 1
++        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
++        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
++        let started = withUnsafePointer(to: &target) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++            }
++        }
++        if started != 0 && errno != EINPROGRESS {
++            close(fd)
++            return nil
++        }
++        return fd
++    }
++
++    private static func openPorts(_ ip: String, _ range: ClosedRange<Int>) -> [UInt16] {
++        var ports: [UInt16] = []
++        var waiting: [pollfd] = []
++        for number in range where number != 62078 {
++            let port = UInt16(number)
++            if let fd = dial(ip, port) {
++                ports.append(port)
++                waiting.append(pollfd(fd: fd, events: Int16(POLLOUT), revents: 0))
++            }
++        }
++        var open: [UInt16] = []
++        var left = waiting.count
++        let deadline = Date().addingTimeInterval(1.5)
++        while left > 0 && Date() < deadline {
++            guard poll(&waiting, nfds_t(waiting.count), 100) > 0 else { continue }
++            for i in waiting.indices where waiting[i].fd >= 0 && waiting[i].revents != 0 {
++                var failure: Int32 = 0
++                var length = socklen_t(MemoryLayout<Int32>.size)
++                getsockopt(waiting[i].fd, SOL_SOCKET, SO_ERROR, &failure, &length)
++                if failure == 0 { open.append(ports[i]) }
++                close(waiting[i].fd)
++                waiting[i].fd = -1
++                left -= 1
++            }
++        }
++        for entry in waiting where entry.fd >= 0 { close(entry.fd) }
++        return open
++    }
++
++    /// Sends the opening RPPairing handshake and looks for an RPPairing reply.
++    private static func answersAsPairing(_ ip: String, _ port: UInt16) -> Bool {
++        guard let fd = dial(ip, port) else { return false }
++        defer { close(fd) }
++        var ready = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++        guard poll(&ready, 1, 2000) == 1 else { return false }
++
++        let body = #"{"message":{"plain":{"_0":{"request":{"_0":{"handshake":{"_0":{"hostOptions":{"attemptPairVerify":true},"wireProtocolVersion":19}}}}}}},"originatedBy":"host","sequenceNumber":0}"#
++        let magic = Array("RPPairing".utf8)
++        var frame = magic
++        frame.append(UInt8(body.utf8.count >> 8))
++        frame.append(UInt8(body.utf8.count & 0xff))
++        frame.append(contentsOf: body.utf8)
++        guard send(fd, frame, frame.count, 0) == frame.count else { return false }
++
++        var reply = [UInt8](repeating: 0, count: magic.count)
++        var have = 0
++        let deadline = Date().addingTimeInterval(4)
++        while have < magic.count && Date() < deadline {
++            var readable = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
++            guard poll(&readable, 1, 200) == 1 else { continue }
++            let got = reply.withUnsafeMutableBytes { buffer in
++                recv(fd, buffer.baseAddress! + have, magic.count - have, 0)
++            }
++            if got <= 0 { return false }
++            have += got
++        }
++        return reply == magic
++    }
 +
 +    func start() {
 +        browser.delegate = self
@@ -157,8 +295,11 @@ index 0000000..ed827ad
 +    var candidates: [UInt16] {
 +        lock.lock()
 +        defer { lock.unlock() }
-+        var out = found.compactMap { UInt16(exactly: $0) }
-+        if !out.contains(49152) { out.append(49152) }
++        var out: [UInt16] = []
++        if let searched { out.append(searched) }
++        for port in found.compactMap({ UInt16(exactly: $0) }) + [49152] where !out.contains(port) {
++            out.append(port)
++        }
 +        return out
 +    }
 +
@@ -850,18 +991,19 @@ index a2faf39..31d1a87 100644
                      .foregroundStyle(.secondary)
                      .multilineTextAlignment(.center)
 diff --git a/Locus/Features/Settings/SettingsView.swift b/Locus/Features/Settings/SettingsView.swift
-index 87ca4b7..7da09ea 100644
+index 87ca4b7..96bb04f 100644
 --- a/Locus/Features/Settings/SettingsView.swift
 +++ b/Locus/Features/Settings/SettingsView.swift
-@@ -75,6 +75,7 @@ struct SettingsView: View {
+@@ -75,6 +75,8 @@ struct SettingsView: View {
                          Text(LocalDevVPN.isConnected ? "Connected" : "Not connected")
                              .foregroundStyle(LocalDevVPN.isConnected ? LocusTheme.statusGood : LocusTheme.statusWarn)
                      }
 +                    LabeledContent("Loopback packets", value: "\(replayLoopbackPackets())")
++                    LabeledContent("Port search", value: PairingPorts.shared.summary)
                      Button("Save tunnel IP") {
                          TunnelConfig.setTargetIP(tunnelIP)
                      }
-@@ -86,14 +87,14 @@ struct SettingsView: View {
+@@ -86,14 +88,14 @@ struct SettingsView: View {
                          }
                      } label: {
                          Label(
