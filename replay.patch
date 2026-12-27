@@ -1,20 +1,21 @@
 diff --git a/Locus/App/LocusApp.swift b/Locus/App/LocusApp.swift
-index 3020474..e251279 100644
+index 3020474..be3b968 100644
 --- a/Locus/App/LocusApp.swift
 +++ b/Locus/App/LocusApp.swift
-@@ -6,6 +6,10 @@ struct LocusApp: App {
+@@ -6,6 +6,11 @@ struct LocusApp: App {
      @StateObject private var pairing = PairingStore()
      @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
  
 +    init() {
 +        replayLoopbackStart()
++        PairingPorts.shared.start()
 +    }
 +
      /// Map when setup finished, or when already paired outside this walkthrough.
      private var showMap: Bool {
          setupComplete || (pairing.hasPairingFile && !SetupGate.isInProgress)
 diff --git a/Locus/Engine/LocationEngine.swift b/Locus/Engine/LocationEngine.swift
-index 9c7bcfe..f05177d 100644
+index 9c7bcfe..ac073b0 100644
 --- a/Locus/Engine/LocationEngine.swift
 +++ b/Locus/Engine/LocationEngine.swift
 @@ -15,7 +15,7 @@ enum LocationEngineError: LocalizedError {
@@ -22,10 +23,86 @@ index 9c7bcfe..f05177d 100644
          case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
          case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
 -        case .tunnelCreate: return "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
-+        case .tunnelCreate: return "Could not open the developer tunnel. Is Loopback on on Wi‑Fi?"
++        case .tunnelCreate: return "Could not open the developer tunnel (\(LocationEngine.lastTunnelDetail))."
          case .remoteServer: return "Connected to the tunnel but RemoteXPC handshake failed."
          case .simulationCreate: return "Could not open Apple’s location simulation service."
          case .locationSet: return "Failed to set simulated coordinates."
+@@ -56,6 +56,9 @@ enum LocationEngine {
+     private static let locationSet: Int32 = 11
+     private static let locationClear: Int32 = 12
+ 
++    /// Why the last tunnel attempt failed, per port.
++    fileprivate(set) static var lastTunnelDetail = ""
++
+     static var isSessionActive: Bool { locationSimulation != nil }
+ 
+     static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
+@@ -106,8 +109,8 @@ enum LocationEngine {
+         }
+ 
+         var address = sockaddr_in()
++        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+         address.sin_family = sa_family_t(AF_INET)
+-        address.sin_port = in_port_t(49152).bigEndian
+         let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
+         guard inetResult == 1 else { return invalidIP }
+ 
+@@ -119,23 +122,40 @@ enum LocationEngine {
+         guard let pairingHandle else { return pairingRead }
+         defer { rp_pairing_file_free(pairingHandle) }
+ 
+-        let providerError = withUnsafePointer(to: &address) { pointer in
+-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+-                tunnel_create_rppairing(
+-                    $0,
+-                    socklen_t(MemoryLayout<sockaddr_in>.stride),
+-                    "LocusLocation",
+-                    pairingHandle,
+-                    nil,
+-                    nil,
+-                    &adapter,
+-                    &handshake
+-                )
++        var notes: [String] = []
++        var connected = false
++        for port in PairingPorts.shared.candidates {
++            address.sin_port = in_port_t(port).bigEndian
++            guard PairingPorts.isOpen(address) else {
++                notes.append("port \(port): nothing there")
++                continue
++            }
++            let providerError = withUnsafePointer(to: &address) { pointer in
++                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                    tunnel_create_rppairing(
++                        $0,
++                        socklen_t(MemoryLayout<sockaddr_in>.stride),
++                        "LocusLocation",
++                        pairingHandle,
++                        nil,
++                        nil,
++                        &adapter,
++                        &handshake
++                    )
++                }
+             }
++            if let providerError {
++                let message = providerError.pointee.message.map { String(cString: $0) } ?? "unknown error"
++                notes.append("port \(port): \(message) (\(providerError.pointee.code))")
++                idevice_error_free(providerError)
++                cleanup()
++                continue
++            }
++            connected = true
++            break
+         }
+-        if let providerError {
+-            idevice_error_free(providerError)
+-            cleanup()
++        guard connected else {
++            lastTunnelDetail = notes.joined(separator: "; ")
+             return tunnelCreate
+         }
+ 
 diff --git a/Locus/Engine/Loopback.swift b/Locus/Engine/Loopback.swift
 new file mode 100644
 index 0000000..76ff295
@@ -52,6 +129,74 @@ index 192345c..1998467 100644
          )
      }
  
+diff --git a/Locus/Engine/PairingPorts.swift b/Locus/Engine/PairingPorts.swift
+new file mode 100644
+index 0000000..ed827ad
+--- /dev/null
++++ b/Locus/Engine/PairingPorts.swift
+@@ -0,0 +1,62 @@
++import Darwin
++import Foundation
++
++/// iOS doesn't always put its pairing listener on port 49152. It advertises the real
++/// port over Bonjour, so keep a note of what is advertised.
++final class PairingPorts: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
++    static let shared = PairingPorts()
++
++    private let browser = NetServiceBrowser()
++    private var services: [NetService] = []
++    private var found: [Int] = []
++    private let lock = NSLock()
++
++    func start() {
++        browser.delegate = self
++        browser.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
++    }
++
++    /// Advertised ports first, then the usual one.
++    var candidates: [UInt16] {
++        lock.lock()
++        defer { lock.unlock() }
++        var out = found.compactMap { UInt16(exactly: $0) }
++        if !out.contains(49152) { out.append(49152) }
++        return out
++    }
++
++    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
++        services.append(service)
++        service.delegate = self
++        service.resolve(withTimeout: 10)
++    }
++
++    func netServiceDidResolveAddress(_ sender: NetService) {
++        guard sender.port > 0 else { return }
++        lock.lock()
++        if !found.contains(sender.port) { found.append(sender.port) }
++        lock.unlock()
++    }
++
++    /// Whether something accepts a TCP connection there within a second.
++    static func isOpen(_ address: sockaddr_in) -> Bool {
++        var target = address
++        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
++        guard fd >= 0 else { return false }
++        defer { close(fd) }
++        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
++        let result = withUnsafePointer(to: &target) {
++            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++            }
++        }
++        if result == 0 { return true }
++        guard errno == EINPROGRESS else { return false }
++        var waiting = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++        guard poll(&waiting, 1, 1000) == 1 else { return false }
++        var failure: Int32 = 0
++        var length = socklen_t(MemoryLayout<Int32>.size)
++        getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &length)
++        return failure == 0
++    }
++}
 diff --git a/Locus/Engine/SpoofSession.swift b/Locus/Engine/SpoofSession.swift
 index 1e362a9..8e0897d 100644
 --- a/Locus/Engine/SpoofSession.swift
