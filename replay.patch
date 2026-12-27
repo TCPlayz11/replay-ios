@@ -1728,7 +1728,7 @@ index 319fa72..ee4271c 100644
  
      /// Starts the tunnel, then returns to Locus via `locus://`.
 diff --git a/project.yml b/project.yml
-index 0d0f8a0..48f4c09 100644
+index 0d0f8a0..d72cac9 100644
 --- a/project.yml
 +++ b/project.yml
 @@ -24,14 +24,13 @@ targets:
@@ -1747,7 +1747,7 @@ index 0d0f8a0..48f4c09 100644
          PRODUCT_NAME: Locus
          MARKETING_VERSION: "1.0.3"
          CURRENT_PROJECT_VERSION: "4"
-@@ -50,11 +49,13 @@ targets:
+@@ -50,6 +49,7 @@ targets:
            - "-lidevice_ffi"
            - "-lc++"
            - "-lz"
@@ -1755,9 +1755,3 @@ index 0d0f8a0..48f4c09 100644
          OTHER_LDFLAGS[sdk=iphoneos*]:
            - "$(inherited)"
            - "-lidevice_ffi"
-           - "-lc++"
-           - "-lz"
-+          - "$(PROJECT_DIR)/Vendor/replaywg/replaywg.o"
-         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
-         HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
-         ENABLE_BITCODE: NO
