@@ -15,6 +15,19 @@ jobs:
           cd app
           git checkout bd0c1c39509ddc76ffe2c295624df903132b556f
           git apply --binary ../replay.patch
+      - name: Build the built-in loopback
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        run: |
+          rustup target add aarch64-apple-ios
+          (cd loopback && cargo test --release && cargo build --release --target aarch64-apple-ios)
+          mkdir -p app/Vendor/replaywg
+          # One object exporting only our two functions, so it can't clash with idevice.
+          xcrun -sdk iphoneos ld -r -arch arm64 -platform_version ios 18.0 18.0 \
+            -u _replay_wg_start -u _replay_wg_reflected \
+            -exported_symbol _replay_wg_start -exported_symbol _replay_wg_reflected \
+            loopback/target/aarch64-apple-ios/release/libreplaywg.a \
+            -o app/Vendor/replaywg/replaywg.o
       - name: Build unsigned app
         working-directory: app
         run: |

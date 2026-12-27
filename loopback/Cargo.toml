@@ -1,0 +1,15 @@
+[package]
+name = "replaywg"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+boringtun = { version = "0.6", default-features = false }
+base64 = "0.22"
+
+[profile.release]
+panic = "abort"
+opt-level = 3

@@ -1,3 +1,57 @@
+diff --git a/Locus/App/LocusApp.swift b/Locus/App/LocusApp.swift
+index 3020474..e251279 100644
+--- a/Locus/App/LocusApp.swift
++++ b/Locus/App/LocusApp.swift
+@@ -6,6 +6,10 @@ struct LocusApp: App {
+     @StateObject private var pairing = PairingStore()
+     @AppStorage(SetupGate.defaultsKey) private var setupComplete = false
+ 
++    init() {
++        replayLoopbackStart()
++    }
++
+     /// Map when setup finished, or when already paired outside this walkthrough.
+     private var showMap: Bool {
+         setupComplete || (pairing.hasPairingFile && !SetupGate.isInProgress)
+diff --git a/Locus/Engine/LocationEngine.swift b/Locus/Engine/LocationEngine.swift
+index 9c7bcfe..f05177d 100644
+--- a/Locus/Engine/LocationEngine.swift
++++ b/Locus/Engine/LocationEngine.swift
+@@ -15,7 +15,7 @@ enum LocationEngineError: LocalizedError {
+         switch self {
+         case .invalidIP: return "Tunnel IP is invalid. Check Settings → Tunnel IP (usually 10.7.0.1)."
+         case .pairingRead: return "Could not read the RPPairing file. Generate one with idevice_pair in RPPairing mode."
+-        case .tunnelCreate: return "Could not open the developer tunnel. Is LocalDevVPN connected on Wi‑Fi?"
++        case .tunnelCreate: return "Could not open the developer tunnel. Is Loopback on on Wi‑Fi?"
+         case .remoteServer: return "Connected to the tunnel but RemoteXPC handshake failed."
+         case .simulationCreate: return "Could not open Apple’s location simulation service."
+         case .locationSet: return "Failed to set simulated coordinates."
+diff --git a/Locus/Engine/Loopback.swift b/Locus/Engine/Loopback.swift
+new file mode 100644
+index 0000000..76ff295
+--- /dev/null
++++ b/Locus/Engine/Loopback.swift
+@@ -0,0 +1,7 @@
++/// Built-in WireGuard responder (loopback/ in the build repo). The WireGuard
++/// app's "Loopback" tunnel talks to it on 127.0.0.1:51820.
++@_silgen_name("replay_wg_start")
++func replayLoopbackStart()
++
++@_silgen_name("replay_wg_reflected")
++func replayLoopbackPackets() -> UInt64
+diff --git a/Locus/Engine/PairOnDeviceService.swift b/Locus/Engine/PairOnDeviceService.swift
+index 192345c..1998467 100644
+--- a/Locus/Engine/PairOnDeviceService.swift
++++ b/Locus/Engine/PairOnDeviceService.swift
+@@ -126,7 +126,7 @@ final class PairOnDeviceService: ObservableObject {
+         teardown()
+         Self.postPlainNotification(
+             title: "Locus paired",
+-            body: "RPPairing is ready. Connect LocalDevVPN, then teleport."
++            body: "RPPairing is ready. Turn on Loopback, then teleport."
+         )
+     }
+ 
 diff --git a/Locus/Engine/SpoofSession.swift b/Locus/Engine/SpoofSession.swift
 index 1e362a9..8e0897d 100644
 --- a/Locus/Engine/SpoofSession.swift
@@ -506,6 +560,19 @@ index 5c93807..914008f 100644
              if let first = coords.first {
                  session.pin = first
                  position = .region(MKCoordinateRegion(center: first, latitudinalMeters: 2000, longitudinalMeters: 2000))
+diff --git a/Locus/Features/Map/RootView.swift b/Locus/Features/Map/RootView.swift
+index 9d41e4c..7211897 100644
+--- a/Locus/Features/Map/RootView.swift
++++ b/Locus/Features/Map/RootView.swift
+@@ -83,7 +83,7 @@ struct StatusBarView: View {
+     private var title: String {
+         switch display {
+         case .notSpoofing: return "Not Spoofing"
+-        case .connectVPN: return "Connect LocalDevVPN"
++        case .connectVPN: return "Turn on Loopback"
+         case .status(let text): return text
+         }
+     }
 diff --git a/Locus/Features/Map/TripPanel.swift b/Locus/Features/Map/TripPanel.swift
 new file mode 100644
 index 0000000..390a541
@@ -622,6 +689,95 @@ index ad05495..bcd0db6 100644
                          .font(.footnote)
                          .foregroundStyle(.secondary)
                  }
+diff --git a/Locus/Features/Settings/PairOnDeviceView.swift b/Locus/Features/Settings/PairOnDeviceView.swift
+index a2faf39..31d1a87 100644
+--- a/Locus/Features/Settings/PairOnDeviceView.swift
++++ b/Locus/Features/Settings/PairOnDeviceView.swift
+@@ -175,8 +175,8 @@ struct PairOnDeviceView: View {
+                 Text("Paired")
+                     .font(.title3.weight(.bold))
+                 Text(mode == .embedded
+-                     ? "Next we’ll set up LocalDevVPN."
+-                     : "RPPairing file saved. Connect LocalDevVPN, then teleport.")
++                     ? "Next we’ll turn on Loopback."
++                     : "RPPairing file saved. Turn on Loopback, then teleport.")
+                     .font(.subheadline)
+                     .foregroundStyle(.secondary)
+                     .multilineTextAlignment(.center)
+diff --git a/Locus/Features/Settings/SettingsView.swift b/Locus/Features/Settings/SettingsView.swift
+index 87ca4b7..7da09ea 100644
+--- a/Locus/Features/Settings/SettingsView.swift
++++ b/Locus/Features/Settings/SettingsView.swift
+@@ -75,6 +75,7 @@ struct SettingsView: View {
+                         Text(LocalDevVPN.isConnected ? "Connected" : "Not connected")
+                             .foregroundStyle(LocalDevVPN.isConnected ? LocusTheme.statusGood : LocusTheme.statusWarn)
+                     }
++                    LabeledContent("Loopback packets", value: "\(replayLoopbackPackets())")
+                     Button("Save tunnel IP") {
+                         TunnelConfig.setTargetIP(tunnelIP)
+                     }
+@@ -86,14 +87,14 @@ struct SettingsView: View {
+                         }
+                     } label: {
+                         Label(
+-                            localDevVPNInstalled ? "Open LocalDevVPN" : "Get LocalDevVPN (App Store)",
++                            "WireGuard in App Store",
+                             systemImage: localDevVPNInstalled ? "lock.shield.fill" : "arrow.down.app.fill"
+                         )
+                     }
+                 } header: {
+                     Text("Tunnel")
+                 } footer: {
+-                    Text("Connect LocalDevVPN before teleporting. Default tunnel IP is 10.7.0.1. Start a spoof on Wi‑Fi first; it can keep working on cellular afterward.")
++                    Text("Turn on Loopback in WireGuard before teleporting. Default tunnel IP is 10.7.0.1. Start a spoof on Wi‑Fi first; it can keep working on cellular afterward.")
+                 }
+ 
+                 Section("Privacy") {
+diff --git a/Locus/Features/Setup/SetupFlowView.swift b/Locus/Features/Setup/SetupFlowView.swift
+index 809d45e..94bcc0c 100644
+--- a/Locus/Features/Setup/SetupFlowView.swift
++++ b/Locus/Features/Setup/SetupFlowView.swift
+@@ -307,12 +307,10 @@ struct SetupFlowView: View {
+                     .foregroundStyle(LocusTheme.accent)
+ 
+                 VStack(spacing: 10) {
+-                    Text(localDevVPNInstalled ? "Connect LocalDevVPN" : "One more app")
++                    Text("Turn on Loopback")
+                         .font(.title.weight(.bold))
+ 
+-                    Text(localDevVPNInstalled
+-                         ? "LocalDevVPN is installed. Open it to turn on the private tunnel Locus needs, then come back here."
+-                         : "LocalDevVPN creates a private tunnel Locus uses to talk to your phone’s location system. Install it, turn it on, then you’re ready to teleport.")
++                    Text("Replay talks to your phone’s location system through the Loopback tunnel in the WireGuard app.")
+                         .font(.body)
+                         .foregroundStyle(.secondary)
+                         .multilineTextAlignment(.center)
+@@ -320,14 +318,8 @@ struct SetupFlowView: View {
+                 }
+ 
+                 VStack(alignment: .leading, spacing: 12) {
+-                    if localDevVPNInstalled {
+-                        tipRow(systemImage: "checkmark.circle.fill", title: "Installed", detail: "LocalDevVPN is on this iPhone.")
+-                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Tap below to open it and start the tunnel. You’ll bounce back to Locus.")
+-                    } else {
+-                        tipRow(systemImage: "arrow.down.app.fill", title: "Install", detail: "Get LocalDevVPN from the App Store.")
+-                        tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "Open it and turn the VPN on. Leave the default IP alone.")
+-                    }
+-                    tipRow(systemImage: "wifi", title: "First teleport on Wi‑Fi", detail: "Start your first teleport while on Wi‑Fi. After that, it can keep working on cellular.")
++                    tipRow(systemImage: "power.circle.fill", title: "Connect", detail: "In WireGuard, switch Loopback on, then come back here.")
++                    tipRow(systemImage: "wifi", title: "First teleport on Wi‑Fi", detail: "Start your first teleport while on Wi‑Fi.")
+                 }
+                 .padding(18)
+                 .locusGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+@@ -346,7 +338,7 @@ struct SetupFlowView: View {
+                 } label: {
+                     HStack(spacing: 8) {
+                         Image(systemName: localDevVPNInstalled ? "lock.shield.fill" : "apple.logo")
+-                        Text(localDevVPNInstalled ? "Open LocalDevVPN" : "Get LocalDevVPN")
++                        Text("Get WireGuard")
+                             .fontWeight(.semibold)
+                     }
+                     .frame(maxWidth: .infinity)
 diff --git a/Locus/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png b/Locus/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 index 5c6137bc8724f4eef0dbf19bb438b92ab98e7f64..398401f89c2d6c03d50b152296a961d235313b8f 100644
 GIT binary patch
@@ -1558,8 +1714,21 @@ index 517fc55..c2710d6 100644
  	<key>CFBundleExecutable</key>
  	<string>$(EXECUTABLE_NAME)</string>
  	<key>CFBundleIdentifier</key>
+diff --git a/Locus/Support/LocalDevVPN.swift b/Locus/Support/LocalDevVPN.swift
+index 319fa72..ee4271c 100644
+--- a/Locus/Support/LocalDevVPN.swift
++++ b/Locus/Support/LocalDevVPN.swift
+@@ -3,7 +3,7 @@ import Foundation
+ import UIKit
+ 
+ enum LocalDevVPN {
+-    static let appStoreURL = URL(string: "https://apps.apple.com/us/app/localdevvpn/id6755608044")!
++    static let appStoreURL = URL(string: "https://apps.apple.com/us/app/wireguard/id1441195209")!
+     static let detectURL = URL(string: "localdevvpn://")!
+ 
+     /// Starts the tunnel, then returns to Locus via `locus://`.
 diff --git a/project.yml b/project.yml
-index 0d0f8a0..dfe1380 100644
+index 0d0f8a0..48f4c09 100644
 --- a/project.yml
 +++ b/project.yml
 @@ -24,14 +24,13 @@ targets:
@@ -1578,3 +1747,17 @@ index 0d0f8a0..dfe1380 100644
          PRODUCT_NAME: Locus
          MARKETING_VERSION: "1.0.3"
          CURRENT_PROJECT_VERSION: "4"
+@@ -50,11 +49,13 @@ targets:
+           - "-lidevice_ffi"
+           - "-lc++"
+           - "-lz"
++          - "$(PROJECT_DIR)/Vendor/replaywg/replaywg.o"
+         OTHER_LDFLAGS[sdk=iphoneos*]:
+           - "$(inherited)"
+           - "-lidevice_ffi"
+           - "-lc++"
+           - "-lz"
++          - "$(PROJECT_DIR)/Vendor/replaywg/replaywg.o"
+         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
+         HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/idevice"
+         ENABLE_BITCODE: NO
